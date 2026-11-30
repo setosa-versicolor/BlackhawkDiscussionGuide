@@ -3,34 +3,22 @@ name: Fetch Guide (Blackhawk auto)
 
 on:
   schedule:
-    # 7am Central: 12:00 UTC during CDT, 13:00 UTC during CST (see gate job)
-    - cron: "0 12 * * 0"
-    - cron: "0 13 * * 0"
+    # Sundays at :17 past each hour, 10:17-16:17 UTC
+    # (4:17-10:17am CST in winter, 5:17-11:17am CDT in summer).
+    # GitHub often starts scheduled runs hours late, so several tries make sure
+    # one lands in the morning. A run that finds no new guide changes nothing.
+    - cron: "17 10-16 * * 0"
   workflow_dispatch: {}
+
+concurrency:
+  group: fetch-guide
+  cancel-in-progress: false
 
 permissions:
   contents: write   # allow pushing guide.json back to the repo
 
 jobs:
-  gate:
-    runs-on: ubuntu-latest
-    outputs:
-      run: ${{ steps.check.outputs.run }}
-    steps:
-      - id: check
-        # Cron is UTC-only: keep whichever of the two schedules is 7am Central today.
-        run: |
-          offset=$(TZ=America/Chicago date +%z)
-          case "${{ github.event.schedule }}" in
-            "0 12 * * 0") want=-0500 ;;
-            "0 13 * * 0") want=-0600 ;;
-            *) want=$offset ;;
-          esac
-          [ "$offset" = "$want" ] && echo run=true >> "$GITHUB_OUTPUT" || echo run=false >> "$GITHUB_OUTPUT"
-
   build:
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +38,14 @@ jobs:
 
       - name: Commit JSON
         run: |
+          # On scheduled runs, only commit when the guide itself is new, so the
+          # extra Sunday tries don't add commits for the same guide.
+          old=$(git show HEAD:data/guide.json 2>/dev/null | jq -r '.url // empty' || true)
+          new=$(jq -r '.url // empty' data/guide.json)
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -n "$new" ] && [ "$old" = "$new" ]; then
+            echo "Guide unchanged ($new); nothing to commit."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "actions@github.com"
           git add data/guide.json

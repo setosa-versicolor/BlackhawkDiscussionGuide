@@ -3,40 +3,30 @@ name: Build & Deploy Discussion Guide
 on:
   workflow_dispatch:
   schedule:
-    # 7am Central: 12:00 UTC during CDT, 13:00 UTC during CST (see gate job)
-    - cron: "0 12 * * 0"
-    - cron: "0 13 * * 0"
+    # Sundays at :17 past each hour, 10:17-16:17 UTC
+    # (4:17-10:17am CST in winter, 5:17-11:17am CDT in summer).
+    # GitHub often starts scheduled runs hours late, so several tries make sure
+    # one lands in the morning. A run that finds no new guide does not deploy.
+    - cron: "17 10-16 * * 0"
 
 permissions:
   contents: read
   pages: write
   id-token: write
 
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: 1
   TZ: America/Chicago
 
 jobs:
-  gate:
+  build:
     runs-on: ubuntu-latest
     outputs:
-      run: ${{ steps.check.outputs.run }}
-    steps:
-      - id: check
-        # Cron is UTC-only: keep whichever of the two schedules is 7am Central today.
-        run: |
-          offset=$(TZ=America/Chicago date +%z)
-          case "${{ github.event.schedule }}" in
-            "0 12 * * 0") want=-0500 ;;
-            "0 13 * * 0") want=-0600 ;;
-            *) want=$offset ;;
-          esac
-          [ "$offset" = "$want" ] && echo run=true >> "$GITHUB_OUTPUT" || echo run=false >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-latest
+      changed: ${{ steps.compare.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,19 +36,39 @@ jobs:
         run: pip install -r requirements.txt
       - name: Build site
         run: python scripts/update.py
+      - id: pages
+        uses: actions/configure-pages@v5
+      - id: compare
+        name: Compare with the live site
+        # Scheduled runs deploy only when the guide differs from what is live,
+        # so the extra Sunday tries don't redeploy or regenerate the hero image.
+        # Manual runs always deploy.
+        run: |
+          new=$(jq -r '.url // empty' site/data/guide.json)
+          live=$(curl -fsSL "${{ steps.pages.outputs.base_url }}/data/guide.json?t=$(date +%s)" | jq -r '.url // empty' || true)
+          echo "Live guide:  ${live:-<none>}"
+          echo "Built guide: ${new:-<none>}"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -n "$new" ] && [ "$live" = "$new" ]; then
+            echo "Guide unchanged; skipping deploy."
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
       - name: Generate hero image
-        if: env.OPENAI_API_KEY != ''
+        if: steps.compare.outputs.changed == 'true' && env.OPENAI_API_KEY != ''
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_IMAGE_MODEL: ${{ vars.OPENAI_IMAGE_MODEL }}
         run: python scripts/generate_hero.py --json site/data/guide.json --out site/data/hero.webp
       - name: Upload artifact
+        if: steps.compare.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
